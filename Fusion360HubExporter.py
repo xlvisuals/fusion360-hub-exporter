@@ -42,6 +42,9 @@ MAX_SUBCOMPONENT_COUNT = 300  # more than this and we don't export subcomponents
 EXPORT_DUPLICATE_COMPONENTS = False  # If False, a component used several times in a design is exported once (where it is first found), not once per occurrence.
 SKIP_COMPLETED_DESIGNS = True  # If True, designs that an earlier run fully exported to the same folder are skipped, unless they have a newer version since.
 COMPLETED_LIST_FILENAME = 'Fusion360HubExporter_completed.txt'  # Written to the output folder; delete it to export everything again.
+SKIP_STALLED_DESIGNS = True  # If True, designs that stalled (or Fusion was closed while exporting them) in an earlier run are skipped, unless they have a newer version since.
+STALLED_LIST_FILENAME = 'Fusion360HubExporter_stalled.txt'  # Written to the output folder; delete a line (or the file) to try that design again.
+IN_PROGRESS_FILENAME = 'Fusion360HubExporter_in_progress.txt'  # Names the design being exported; left behind if Fusion stalls or is closed.
 OVERWRITE_EXISTING = True
 LOGGER_NAME = "Fusion360 Hub Exporter"
 
@@ -88,6 +91,11 @@ try:
             self.overwrite_existing = OVERWRITE_EXISTING
             self.export_duplicate_components = EXPORT_DUPLICATE_COMPONENTS
             self.skip_completed = options.get('skip_completed', SKIP_COMPLETED_DESIGNS)
+            self.skip_stalled = options.get('skip_stalled', SKIP_STALLED_DESIGNS)
+            self.stalled_list_path = None
+            self.in_progress_path = None
+            self.stalled = {}  # DataFile id -> version number that stalled in an earlier run
+            self.num_skipped_stalled = 0
             self.completed_list_path = None
             self.completed = {}  # DataFile id -> version number fully exported by an earlier run
             self.exported_components = set()  # components already written for the current design
@@ -132,15 +140,24 @@ try:
                 self.log.info("Python version: {}".format(sys.version))
                 self.log.info(
                     "Options: open hidden={}, screenshots={}, formats={}, sketches={}, bodies={}, "
-                    "subcomponents={} (max {}), skip completed={}, overwrite={}, duplicate components={}".format(
+                    "subcomponents={} (max {}), skip completed={}, skip stalled={}, overwrite={}, duplicate components={}".format(
                         self.open_hidden, self.export_screenshot, ",".join(self.export_formats) or "none",
                         self.export_sketches, self.export_bodies, self.export_subcomponents,
-                        self.max_subcomponent_count, self.skip_completed, self.overwrite_existing,
+                        self.max_subcomponent_count, self.skip_completed, self.skip_stalled, self.overwrite_existing,
                         self.export_duplicate_components))
 
                 self.completed_list_path = os.path.join(output_path, COMPLETED_LIST_FILENAME)
                 if self.skip_completed:
                     self._load_completed_list()
+
+                self.stalled_list_path = os.path.join(output_path, STALLED_LIST_FILENAME)
+                self.in_progress_path = os.path.join(output_path, IN_PROGRESS_FILENAME)
+                self._recover_in_progress()
+                if self.skip_stalled:
+                    self.stalled = self._read_id_version_file(self.stalled_list_path)
+                    if self.stalled:
+                        self.log.info("{} design(s) stalled in an earlier run and will be skipped unless changed (see \"{}\").".format(
+                            len(self.stalled), self.stalled_list_path))
 
                 try:
                     self._export_data(output_path)
@@ -156,16 +173,21 @@ try:
                 self.log.removeHandler(self.file_handler)
                 self.file_handler.close()
 
+            stalled_note = ""
+            if self.num_skipped_stalled:
+                stalled_note = "\n\n{} design(s) were skipped because they stalled in an earlier run. " \
+                               "They are listed in {}.".format(self.num_skipped_stalled, STALLED_LIST_FILENAME)
+
             if self.was_cancelled:
-                self.ui.messageBox("Cancelled!")
+                self.ui.messageBox("Cancelled!" + stalled_note)
             elif self.num_issues > 0:
                 self.ui.messageBox(
                     "The exporting process ran into {num_issues} issue{english_plurals}. Please check the log for more information".format(
                         num_issues=self.num_issues,
                         english_plurals="s" if self.num_issues > 1 else ""
-                    ))
+                    ) + stalled_note)
             else:
-                self.ui.messageBox("Export finished successfully.")
+                self.ui.messageBox("Export finished successfully." + stalled_note)
 
         def _export_data(self, output_path):
             self.progress_dialog = self.ui.createProgressDialog()
@@ -260,10 +282,64 @@ try:
                 self.completed = {}
                 self.log.warning("Could not read \"{}\", exporting all designs: {}".format(self.completed_list_path, e))
 
+        def _read_id_version_file(self, path):
+            # Each line: <DataFile id> TAB <version number> TAB <design name>. Returns {id: version}.
+            result = {}
+            if not path or not os.path.exists(path):
+                return result
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        parts = line.rstrip('\n').split('\t')
+                        if len(parts) >= 2 and parts[0]:
+                            try:
+                                result[parts[0]] = int(parts[1])
+                            except ValueError:
+                                pass  # ignore malformed lines
+            except Exception as e:
+                self.log.warning("Could not read \"{}\": {}".format(path, e))
+                return {}
+            return result
+
+        def _id_version_line(self, file: adsk.core.DataFile):
+            return "{}\t{}\t{}\n".format(file.id, file.versionNumber, file.name.replace('\t', ' ').replace('\n', ' '))
+
+        def _recover_in_progress(self):
+            # An in-progress file left behind means the previous run never finished that design:
+            # Fusion stalled on it, crashed, or was closed. Record it as stalled so it can be skipped.
+            if not os.path.exists(self.in_progress_path):
+                return
+            try:
+                with open(self.in_progress_path, 'r', encoding='utf-8') as f:
+                    line = f.readline()
+                if line.strip():
+                    with open(self.stalled_list_path, 'a', encoding='utf-8') as f:
+                        f.write(line if line.endswith('\n') else line + '\n')
+                    name = line.rstrip('\n').split('\t')[-1]
+                    self.log.warning("The previous run did not finish design \"{}\" (Fusion stalled or was closed). "
+                                     "Added it to \"{}\".".format(name, self.stalled_list_path))
+                os.remove(self.in_progress_path)
+            except Exception as e:
+                self.log.warning("Could not process \"{}\": {}".format(self.in_progress_path, e))
+
+        def _set_in_progress(self, file: adsk.core.DataFile):
+            try:
+                with open(self.in_progress_path, 'w', encoding='utf-8') as f:
+                    f.write(self._id_version_line(file))
+            except Exception as e:
+                self.log.warning("Could not write \"{}\": {}".format(self.in_progress_path, e))
+
+        def _clear_in_progress(self):
+            try:
+                if os.path.exists(self.in_progress_path):
+                    os.remove(self.in_progress_path)
+            except Exception as e:
+                self.log.warning("Could not remove \"{}\": {}".format(self.in_progress_path, e))
+
         def _mark_completed(self, file: adsk.core.DataFile):
             try:
                 with open(self.completed_list_path, 'a', encoding='utf-8') as f:
-                    f.write("{}\t{}\t{}\n".format(file.id, file.versionNumber, file.name.replace('\t', ' ').replace('\n', ' ')))
+                    f.write(self._id_version_line(file))
                 self.completed[file.id] = file.versionNumber
             except Exception as e:
                 self.log.warning("Could not record \"{}\" as completed: {}".format(file.name, e))
@@ -301,7 +377,18 @@ try:
                 except Exception as e:
                     self.log.warning("Could not check whether \"{}\" was already exported: {}".format(file.name, e))
 
+            if self.skip_stalled:
+                try:
+                    if self.stalled.get(file.id) == file.versionNumber:
+                        self.num_skipped_stalled += 1
+                        self.log.warning("Skipping design \"{}\" (version {} stalled in an earlier run; remove it from "
+                                         "\"{}\" to try again)".format(file.name, file.versionNumber, self.stalled_list_path))
+                        return
+                except Exception as e:
+                    self.log.warning("Could not check whether \"{}\" stalled before: {}".format(file.name, e))
+
             self.log.info("Exporting design \"{}\" (opening...)".format(file.name))
+            self._set_in_progress(file)
 
             started = datetime.now()
             issues_before = self.num_issues
@@ -328,6 +415,8 @@ try:
                 except BaseException as ex:
                     self.num_issues += 1
                     self.log.exception("Failed to close \"{}\"".format(file.name), exc_info=ex)
+                self._clear_in_progress()
+                adsk.doEvents()
                 return
 
             try:
@@ -377,6 +466,7 @@ try:
                     export_manager: adsk.fusion.ExportManager = design.exportManager
 
                     # Write f3d/f3z file
+                    self.log.info("Writing Fusion archive \"{}\"".format(file_export_path))
                     options = export_manager.createFusionArchiveExportOptions(file_export_path)
                     export_manager.execute(options)
 
@@ -403,6 +493,8 @@ try:
                 except BaseException as ex:
                     self.num_issues += 1
                     self.log.exception("Failed to close \"{}\"".format(file.name), exc_info=ex)
+
+                self._clear_in_progress()
 
                 # Let Fusion finish closing the document and process its UI events before
                 # opening the next one, so closed documents don't pile up during a long run.
@@ -735,6 +827,11 @@ try:
                 oi["skip_completed"].tooltip = (
                     "Skip designs an earlier run fully exported to the same folder, unless they changed since.")
 
+                oi["skip_stalled"] = opts.addBoolValueInput(
+                    "opt_skip_stalled", "Skip designs that stalled before", True, "", SKIP_STALLED_DESIGNS)
+                oi["skip_stalled"].tooltip = (
+                    "Skip designs on which an earlier run stalled (or Fusion was closed), unless they changed since.")
+
                 _state["option_inputs"] = oi
 
                 # --- Projects ---
@@ -812,6 +909,7 @@ try:
                     "export_subcomponents": oi["export_subcomponents"].value,
                     "max_subcomponent_count": max(0, int(oi["max_subcomponent_count"].value)),
                     "skip_completed": oi["skip_completed"].value,
+                    "skip_stalled": oi["skip_stalled"].value,
                 }
                 selected_ids = set(
                     project_id for project_id, checkbox in _state["checkboxes"] if checkbox.value)
